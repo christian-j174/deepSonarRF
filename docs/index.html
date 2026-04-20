@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepSonar &mdash; RF Signal Detection in the 7 GHz Band</title>
+  <meta name="description" content="Documentation for DeepSonar: a DSP + XGBoost pipeline for detecting 5G-like transmissions in raw IQ data from the VLA radio telescope." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">SpectrumX Data Analysis Competition &middot; UPRM Team</p>
+      <h1>DeepSonar</h1>
+      <p class="lede">RF Signal Detection in the 7 GHz Band</p>
+      <p>
+        A DSP-based signal detection pipeline for identifying 5G-like transmissions
+        in raw IQ data from the Very Large Array (VLA) radio telescope.
+        Achieved <strong>0.87 accuracy</strong> on the competition platform.
+      </p>
+
+      <nav class="toc">
+        <a href="#overview">Overview</a>
+        <a href="#pipeline">Pipeline</a>
+        <a href="#features">Features</a>
+        <a href="#usage">Usage</a>
+        <a href="#model">Model</a>
+        <a href="#results">Results</a>
+        <a href="#design">Design Decisions</a>
+        <a href="#exploration">Model Exploration</a>
+        <a href="#cnn">CNN Experiment</a>
+        <a href="#validation">Statistical Validation</a>
+        <a href="#strengths">Strengths</a>
+        <a href="#limitations">Limitations &amp; Future Work</a>
+        <a href="#requirements">Requirements</a>
+      </nav>
+    </header>
+
+    <section id="overview">
+      <h2>Overview</h2>
+      <p>
+        This system detects active user transmissions from 1-second complex baseband IQ
+        recordings (10M samples at 100 MHz sampling rate, ~7 GHz center frequency).
+        It uses handcrafted signal processing features and a gradient-boosted tree ensemble
+        &mdash; no deep learning required.
+      </p>
+      <p>
+        Input: a <code>.npy</code> file containing a <code>complex64/complex128</code> array
+        of shape <code>(10000000,)</code>. Output: binary prediction,
+        <code>1</code> (signal) or <code>0</code> (noise).
+      </p>
+    </section>
+
+    <section id="pipeline">
+      <h2>Pipeline</h2>
+<pre><code>Raw IQ File (.npy, 10M complex samples)
+       |
+       v
+  Feature Extraction (38 DSP features)
+       |
+       v
+  Auto-Prune (drop zero-importance -> 19 features)
+       |
+       v
+  StandardScaler (zero-mean, unit-variance)
+       |
+       v
+  5-Model XGBoost Ensemble (average probabilities)
+       |
+       v
+  Youden-J Threshold (0.4408) -> Signal (1) or Noise (0)</code></pre>
+    </section>
+
+    <section id="features">
+      <h2>Features</h2>
+      <p>
+        38 features are extracted across 8 categories. Automatic importance-based pruning
+        keeps 19.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Category</th><th>Features</th><th>Key idea</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Spectral Shape</td>
+            <td>spectral_flatness, spectral_entropy, spectral_bandwidth, spectral_edge_density, psd_skewness</td>
+            <td>How the power spectrum deviates from flat white noise</td>
+          </tr>
+          <tr>
+            <td>Peak Detection</td>
+            <td>peak_to_mean_ratio, subband_energy_max_ratio, spectral_peak_sharpness</td>
+            <td>Narrowband energy concentration above the noise floor</td>
+          </tr>
+          <tr>
+            <td>Cyclostationary</td>
+            <td>autocorrelation_peak, cyclic_autocorrelation_score</td>
+            <td>OFDM cyclic prefix periodicity via FFT-based autocorrelation</td>
+          </tr>
+          <tr>
+            <td>Eigenvalue (MME)</td>
+            <td>eigenvalue_ratio_mme (ws=128), eigenvalue_ratio_mme_mid (ws=512)</td>
+            <td>Max/min eigenvalue ratio of the sample covariance matrix</td>
+          </tr>
+          <tr>
+            <td>Hi-Res PSD</td>
+            <td>hires_spectral_flatness, hires_spectral_entropy</td>
+            <td>Welch PSD at 4096-bin resolution (24.4 kHz/bin)</td>
+          </tr>
+          <tr>
+            <td>Temporal Coherence</td>
+            <td>psd_similarity_mean, psd_similarity_min</td>
+            <td>Cosine similarity of PSD across time chunks</td>
+          </tr>
+          <tr>
+            <td>Temporal</td>
+            <td>temporal_energy_variance</td>
+            <td>Energy consistency across 16 time chunks</td>
+          </tr>
+          <tr>
+            <td>Statistical</td>
+            <td>energy, zero_crossing_rate</td>
+            <td>Basic signal statistics</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        Top 3 features by importance: <strong>spectral_edge_density (30.5%)</strong>,
+        <strong>spectral_bandwidth (23.0%)</strong>,
+        <strong>spectral_flatness (11.8%)</strong>
+        &mdash; all spectral shape measures that quantify deviation from white noise.
+      </p>
+    </section>
+
+    <section id="usage">
+      <h2>Usage</h2>
+
+      <h3>Inference</h3>
+<pre><code>from main import evaluate
+
+result = evaluate("path/to/iq_file.npy")  # returns 0 (noise) or 1 (signal)</code></pre>
+      <p>
+        Input: <code>.npy</code> file containing a complex64/complex128 array of shape
+        <code>(10000000,)</code>.
+      </p>
+
+      <h3>Training (requires labeled IQ dataset)</h3>
+<pre><code># 1. Extract features from all labeled IQ files
+cd src &amp;&amp; python training.py
+
+# 2. Train ensemble, prune features, compute threshold
+python phase2_hybrid_stack.py
+
+# 3. Validate
+cd .. &amp;&amp; python comprehensive_eval.py</code></pre>
+
+      <h3>Project structure</h3>
+<pre><code>main.py                          # Self-contained inference entry point (423 lines)
+user_reqs.txt                    # Python dependencies
+
+src/
+  features.py                    # 38 DSP feature function definitions
+  training.py                    # Feature extraction -> features.csv
+  phase2_hybrid_stack.py         # Ensemble training + threshold calibration
+
+comprehensive_eval.py            # 3-part evaluation (sim + error analysis + hold-out)
+validate_multiseed.py            # Multi-seed stability validation
+build_submission.py              # Package submission zip</code></pre>
+    </section>
+
+    <section id="model">
+      <h2>Model Configuration</h2>
+      <table>
+        <tbody>
+          <tr><th>Classifier</th><td>XGBoost (gradient-boosted trees)</td></tr>
+          <tr><th>Ensemble</th><td>5 models, seeds [42, 123, 777, 2024, 999]</td></tr>
+          <tr><th>Trees per model</th><td>300, max_depth = 3</td></tr>
+          <tr><th>Learning rate</th><td>0.05</td></tr>
+          <tr><th>Regularization</th><td>L1 = 0.1, L2 = 1.0, min_child_weight = 5</td></tr>
+          <tr><th>Class balancing</th><td>scale_pos_weight = 0.5</td></tr>
+          <tr><th>Threshold</th><td>0.4408 (Youden-J statistic, no manual bias)</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="results">
+      <h2>Results</h2>
+      <table>
+        <tbody>
+          <tr><th>Platform Accuracy</th><td><strong>0.87</strong></td></tr>
+          <tr><th>True Positive Rate</th><td>0.80</td></tr>
+          <tr><th>False Positive Rate</th><td>0.06</td></tr>
+          <tr><th>OOF ROC AUC (training)</th><td>0.983</td></tr>
+          <tr><th>Hold-out Accuracy (5 splits)</th><td>0.913 &plusmn; 0.016</td></tr>
+          <tr><th>Inference time</th><td>~6&ndash;8 seconds per sample (CPU)</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="design">
+      <h2>Design Decisions</h2>
+      <ol>
+        <li>
+          <strong>No deep learning.</strong>
+          A CNN was tested but contributed only 1.3% feature importance on 240 training
+          samples. Removed in favor of pure DSP features.
+        </li>
+        <li>
+          <strong>Automatic feature pruning.</strong>
+          XGBoost identifies zero-importance features and drops them (38 to 19).
+          This prevents overfitting &mdash; versions with 29+ features degraded to 0.84
+          accuracy on the platform.
+        </li>
+        <li>
+          <strong>Multi-resolution analysis.</strong>
+          Two Welch PSD resolutions (1024 and 4096 bins) and two eigenvalue window sizes
+          (128 and 512) capture both broadband and narrowband signals.
+        </li>
+        <li>
+          <strong>Pure Youden-J threshold.</strong>
+          Manual threshold biasing was tested and consistently hurt performance.
+          The optimal operating point for the balanced 50/50 test set is the unbiased
+          Youden-J statistic.
+        </li>
+      </ol>
+    </section>
+
+    <section id="exploration">
+      <h2>Model Exploration</h2>
+      <p>
+        The final architecture was the product of extensive model exploration.
+        Early experiments evaluated multiple classifier families on the same DSP
+        feature set:
+      </p>
+      <ul>
+        <li>
+          <strong>Fuzzy logic inference systems</strong> lacked the precision needed
+          for threshold-based detection decisions.
+        </li>
+        <li>
+          <strong>Logistic regression</strong> provided an interpretable baseline but
+          could not capture the nonlinear feature interactions critical for borderline
+          samples.
+        </li>
+        <li>
+          <strong>Standalone RandomForest</strong> was competitive but consistently
+          slightly below XGBoost in OOF AUC.
+        </li>
+        <li>
+          <strong>XGBoost</strong> emerged as the best single-model family due to its
+          built-in regularization, native handling of class imbalance, and ability
+          to learn nonlinear decision boundaries on small datasets.
+        </li>
+      </ul>
+      <p>
+        Model diversity was also shown to be ineffective: an XGBoost + RandomForest
+        blend (v8) produced identical detection outcomes, confirming that the
+        bottleneck is feature representation rather than classifier choice.
+      </p>
+    </section>
+
+    <section id="cnn">
+      <h2>CNN Experiment and Synthetic Data</h2>
+      <p>
+        The initial system (v1) paired XGBoost with a lightweight CNN (5,537
+        parameters) operating on 64&times;64 spectrograms. Feature importance analysis
+        revealed that the CNN score contributed only 1.3% to the final model;
+        the handcrafted DSP features dominated all detection decisions.
+      </p>
+      <p>
+        Suspecting that the CNN's poor contribution stemmed from the extremely
+        limited training set (240 samples), a synthetic signal generator was built
+        to produce artificial 5G-like IQ waveforms matching the key characteristics
+        of the target signals: OFDM subcarrier structure, cyclic prefix repetition,
+        and realistic SNR profiles across the 100 MHz bandwidth. The goal was to
+        augment the training set with thousands of synthetic samples so the CNN
+        could learn meaningful spectrogram patterns.
+      </p>
+      <p>
+        The synthetic data did not yield any measurable improvement: the CNN trained
+        on augmented data still contributed negligibly to the ensemble, and platform
+        accuracy remained at or below the version without augmentation. This
+        confirmed that the detection bottleneck was not model capacity or training
+        data volume, but rather the fundamental feature representation problem. At
+        extremely low SNR, the target signals simply do not produce distinguishable
+        patterns in any of the representations tested.
+      </p>
+      <p>
+        The CNN was therefore permanently removed from the final system (v3 onward),
+        eliminating the TensorFlow dependency and reducing inference latency while
+        maintaining identical detection performance.
+      </p>
+    </section>
+
+    <section id="validation">
+      <h2>Statistical Validation</h2>
+      <p>
+        To formally validate detection performance, the observed out-of-fold AUC of
+        0.994 was tested against the null hypothesis of random discrimination
+        (AUC = 0.5) via a Mann-Whitney U test, yielding
+        <strong>z = 12.2 (p &lt; 10<sup>&minus;34</sup>)</strong>.
+        A 95% Hanley-McNeil confidence interval for the true AUC is
+        <strong>[0.969, 0.998]</strong>, confirming that the classifier's
+        discrimination far exceeds chance even under sampling variability.
+      </p>
+    </section>
+
+    <section id="strengths">
+      <h2>Strengths</h2>
+      <p>
+        The primary strength of this approach is its interpretability and
+        robustness. Every feature has a clear physical interpretation rooted in
+        signal processing theory, and the automatic pruning mechanism prevents
+        overfitting on the small dataset. The eigenvalue-based MME detector and
+        cyclostationary features offer theoretically grounded detection capabilities
+        that complement the purely statistical spectral shape features. The 5-model
+        ensemble reduces prediction variance compared to a single classifier, while
+        staying lightweight with no deep learning dependencies.
+      </p>
+      <p>
+        Feature count proved to be the most critical design variable: with 240
+        training samples, keeping features at or below 19 after pruning prevented
+        overfitting, and every version exceeding 22 features degraded platform
+        accuracy. The pure Youden-J threshold optimizes balanced accuracy on the
+        50/50 test set, and manual threshold biasing consistently degraded platform
+        performance.
+      </p>
+    </section>
+
+    <section id="limitations">
+      <h2>Limitations and Future Work</h2>
+      <p>
+        The primary limitation is the detection floor imposed by persistent false
+        negatives. These signals have feature values (across all 38 dimensions)
+        that fall within the noise distribution; specifically, their eigenvalue
+        ratio is only 1.26&times; above noise, compared to 5&times;+ for detectable
+        signals. This represents a fundamental physics limitation rather than an
+        algorithmic one: at sufficiently low SNR, the transmitted signal does not
+        induce measurable statistical deviation from thermal noise within a
+        1-second observation window.
+      </p>
+      <p>
+        The 240-sample training set imposes a hard constraint on model complexity.
+        Deep learning approaches were tested (the 5,537-parameter CNN in v1) but
+        contributed negligible information beyond the handcrafted features and were
+        removed.
+      </p>
+      <p>Potential improvements:</p>
+      <ul>
+        <li>Longer coherent integration across multiple 1-second windows, if available.</li>
+        <li>Cyclic spectral density analysis at the OFDM symbol rate.</li>
+        <li>Semi-supervised approaches that leverage unlabeled test data.</li>
+        <li>Learned feature extractors (1D-CNN on raw IQ), conditional on more training data.</li>
+      </ul>
+    </section>
+
+    <section id="requirements">
+      <h2>Requirements</h2>
+<pre><code>Python &gt;= 3.10
+numpy
+scipy
+scikit-learn
+joblib
+xgboost</code></pre>
+<pre><code>pip install numpy scipy scikit-learn joblib xgboost</code></pre>
+    </section>
+
+    <footer>
+      <p>DeepSonar &middot; UPRM Team &middot; SpectrumX Data Analysis Competition</p>
+    </footer>
+  </main>
+</body>
+</html>
